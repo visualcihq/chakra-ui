@@ -1,0 +1,82 @@
+name: VisualCI
+
+# Screenshots every Storybook story in the light and dark themes and sends them
+# to VisualCI, which shows the stories a pull request changes for review.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visualci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  storybook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/composite-actions/install
+      - name: Build Storybook
+        run: pnpm build:storybook
+      - uses: actions/upload-artifact@v7
+        with:
+          name: storybook-static
+          path: storybook-static/
+          retention-days: 1
+
+  screenshots:
+    needs: storybook
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        theme: [light, dark]
+        shard: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .storybook
+      - uses: actions/download-artifact@v8
+        with:
+          name: storybook-static
+          path: storybook-static
+      - name: Screenshot every story (${{ matrix.theme }} ${{ matrix.shard }})
+        run: |
+          mkdir -p /tmp/pw && cp .storybook/visualci-shots.mjs /tmp/pw/
+          cd /tmp/pw && npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1.65.2 >/dev/null
+          node /tmp/pw/visualci-shots.mjs "$GITHUB_WORKSPACE/storybook-static" "$GITHUB_WORKSPACE/visualci-out" ${{ matrix.theme }} --shard=${{ matrix.shard }}
+        env:
+          HOME: /root
+      - uses: actions/upload-artifact@v7
+        with:
+          name: visualci-${{ matrix.theme }}-${{ strategy.job-index }}
+          path: visualci-out/
+          retention-days: 1
+
+  upload:
+    needs: screenshots
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          sparse-checkout: visualci.yml
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: visualci-*
+          path: visualci-out
+          merge-multiple: true
+      - uses: DocSpring/visualci/clients/github-action@v0.2.33
+        with:
+          token: ${{ secrets.VISUALCI_TOKEN }}
+          upload: visualci-out
